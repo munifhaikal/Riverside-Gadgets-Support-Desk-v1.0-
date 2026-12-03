@@ -1,0 +1,27 @@
+# Secrets & environment files
+.env
+*.pem
+*.key
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Generated evaluation artifacts & logs
+evaluation/eval_results/
+logs/
+*.log
+
+# Course reference archive & runtime session/auth state (never commit)
+submission notes/
+backend/data/sessions.json
+backend/data/password_resets.json
+backend/data/auth_limits.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
