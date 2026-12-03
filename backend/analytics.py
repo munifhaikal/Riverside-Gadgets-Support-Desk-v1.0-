@@ -66,14 +66,12 @@ def list_cases(
     start_date: date | None = None,
     end_date: date | None = None,
 ) -> list[dict]:
-    """Return cases filtered by MYT date period/custom range and optional customer email."""
-    cases = case_store.ensure_seed_cases()
-    target_email = (customer_email or "").strip().lower()
+    """Return cases from PostgreSQL filtered by MYT date period/custom range and email."""
+    cases = case_store.load_all_cases(customer_email=customer_email)
     filtered = [
         c
         for c in cases
-        if (not target_email or c.get("customer_email", "").lower() == target_email)
-        and matches_period(
+        if matches_period(
             storage.myt_date_from_iso(c.get("created_at")),
             period,
             start_date=start_date,

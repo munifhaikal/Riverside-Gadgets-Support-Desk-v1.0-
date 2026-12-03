@@ -30,9 +30,9 @@ Automate routine e-commerce customer support (order tracking, shipping inquiries
 | **Staff (`emp`)** | **Agent Work Desk** | View **Cases Dashboard** (`Today`, `This week`, `This month`, `This year`, `All time`, `Custom date` in MYT; KPI cards; Auto-resolution donut; adaptive Daily/Weekly/Monthly completion chart; 2×2 distributions), view **Orders Dashboard**, and review **Pending Approval** tickets (row list -> **View** detail -> edit draft, **Approve & send**, or **Reject & escalate**). |
 
 ### Current Limits
-- Uses local JSON files under `backend/data/` instead of PostgreSQL for storage.
 - Intended to run behind a TLS/HTTPS reverse proxy (`Nginx` / `Caddy`) in production; local runs bind to `http://localhost:8501`.
 - Demo accounts ending in `.test` simulate email delivery locally instead of dispatching external SMTP mail.
+- PostgreSQL runs locally without automated cold archival jobs; retention windows are documented below and can be scheduled with `pg_cron`.
 
 ### Tech Stack & Exact Versions
 
@@ -40,11 +40,11 @@ Automate routine e-commerce customer support (order tracking, shipping inquiries
 |---|---|---|
 | **Runtime** | `Python 3.14.9` | Application runtime |
 | **Web UI & Charts** | `streamlit==1.67.0`, `pandas==2.3.3` | Role-routed UI portals, dashboards & interactive Apache ECharts (`st.echarts_chart`) |
+| **Database** | `PostgreSQL 18`, `psycopg==3.3.9`, `psycopg-binary==3.3.9` | Relational storage for `users`, `orders`, `cases`, `sessions`, `password_resets`, `auth_limits` (`backend/schema.sql`) |
 | **Orchestration** | `langgraph==1.2.20` | 9-node stateful workflow (`StateGraph`, `InMemorySaver`, `interrupt` / `Command`) |
 | **LLM & Schemas** | `langchain==1.3.18`, `langchain-openai==1.7.4`, `langchain-core==1.7.7`, `pydantic==2.13.5` | Structured ticket classification (`Triage`), policy-grounded drafting & token accounting |
-| **Security & Config** | `bcrypt==5.0.0`, `python-dotenv==1.2.4` | Salted `bcrypt` password hashing (cost 12), sliding-window rate limits, SHA-256 session/reset tokens & env loading |
-| **Storage & Email** | Local JSON files + Python `smtplib`/`ssl` | Persisted accounts, orders, cases, sessions, rate counters & Gmail SMTP SSL delivery |
-| **Observability** | `langfuse==3.15.0` | OpenTelemetry tracing with opaque `user_id` (`USR-xxx`) |
+| **Security & Encryption** | `bcrypt==5.0.0`, `cryptography==50.0.2`, `python-dotenv==1.2.4` | Salted `bcrypt` password hashing (cost 12), Fernet AES encryption at rest (`PRIVACY_KEY`), HMAC blind indexes & rate limits |
+| **Email & Observability** | `smtplib`/`ssl`, `langfuse==3.15.0` | Gmail SMTP SSL dispatch & OpenTelemetry tracing with opaque `user_id` (`USR-xxx`) |
 
 ---
 
@@ -54,6 +54,7 @@ Follow these steps in order from a clean machine:
 
 ### 2.1 Prerequisites
 - **Python 3.11+** (tested on **Python 3.14.9**) and **pip** (or Conda).
+- **PostgreSQL 16+** (tested on **PostgreSQL 18**, listening on `127.0.0.1:5432`).
 - An OpenAI-compatible API key (`OPENAI_API_KEY`).
 - Optional: A Gmail address + Google App Password for live password-reset / reply emails, and a Langfuse server for tracing.
 
@@ -68,7 +69,7 @@ cd "Week 6"
 pip install -r requirements.txt
 ```
 
-### 2.3 Configure Environment Variables (`.env`)
+### 2.3 Generate Encryption Key & Configure `.env`
 
 Copy `.env.example` to `.env`:
 
@@ -76,20 +77,36 @@ Copy `.env.example` to `.env`:
 copy .env.example .env
 ```
 
+Generate a fresh Fernet `PRIVACY_KEY`:
+
+```powershell
+python backend/manage.py new-key
+```
+
 Fill in the variables inside `.env` (never commit `.env`):
 
-| Variable | How to Obtain | Required? |
+| Variable | How to Obtain / Example | Required? |
 |---|---|---|
-| `LLM_PROVIDER` / `LLM_MODEL` | Set to `openai` and `gpt-6-luna` (or any supported chat model) | Yes |
+| `LLM_PROVIDER` / `LLM_MODEL` | `openai` / `gpt-6-luna` (or any supported model) | Yes |
 | `OPENAI_API_KEY` | Generate from the OpenAI API Keys dashboard | Yes |
-| `LLM_PRICE_INPUT_USD_PER_1M` / `LLM_PRICE_OUTPUT_USD_PER_1M` | Copy USD/1M token rates (`0.10` / `0.50` for `gpt-6-luna`) for cost reporting | Recommended |
+| `DB_HOST` / `DB_PORT` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` | `127.0.0.1` / `5432` / `riverside` / `supportdesk_app` + strong DB password | Yes |
+| `PRIVACY_KEY` | Output of `python backend/manage.py new-key` | Yes |
+| `LLM_PRICE_INPUT_USD_PER_1M` / `LLM_PRICE_OUTPUT_USD_PER_1M` | USD/1M token rates (`0.10` / `0.50` for `gpt-6-luna`) for cost reporting | Recommended |
 | `GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD` | Enable 2FA on Gmail -> Google Account Security -> App Passwords (16-char token) | Optional (`.test` simulated) |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL` | Create project keys in Langfuse (`http://localhost:3000` if self-hosted) | Optional |
 
-### 2.4 Seed Test Users & Sample Data
+### 2.4 Create PostgreSQL Database, Schema & Seed Data
+
+Provision the database and apply `backend/schema.sql`:
 
 ```powershell
-python evaluation/seed_users.py
+python backend/manage.py setup-db
+```
+
+Seed the test users, orders, and cases into PostgreSQL (safe to run multiple times):
+
+```powershell
+python backend/manage.py seed
 ```
 
 ### 2.5 Start the Application
@@ -131,7 +148,7 @@ flowchart LR
     FE --> CUST["customer_portal.py<br/>Chatbot · Orders · Tickets"]
     FE --> STAFF["staff_portal.py<br/>Cases/Orders ECharts · Queue"]
     FE --> BE["backend/<br/>security · user_service · order_service<br/>pii_filter · guardrails · analytics · case_store"]
-    BE --> DATA[("backend/data/*.json<br/>& knowledge_base.md")]
+    BE --> CRYPTO["crypto.py (Fernet + HMAC)"] --> PG[("PostgreSQL 18<br/>(6 Tables)")]
     BE --> WF["support_workflow.py<br/>LangGraph 9-Node Engine"]
     WF --> LLM(["OpenAI LLM API<br/>(Zero PII / Masked IDs)"])
     WF --> MAIL["mailer.py<br/>Gmail SMTP SSL"]
@@ -141,7 +158,7 @@ flowchart LR
 ### 3.2 Folder Guide
 
 - **`.streamlit/`**: Streamlit runtime & primary theme settings (`config.toml`).
-- **`backend/`**: Modular business logic — authentication & rate limits (`security.py`, `user_service.py`), Malaysian PII redaction & `ORDER_n`/`TRACKING_n` masking (`pii_filter.py`), input guardrails & USD cost helpers (`guardrails.py`), ownership-scoped orders (`order_service.py`), policy retrieval (`policy_kb.py`), case store (`case_store.py`), MYT analytics (`analytics.py`), LangGraph orchestration (`support_workflow.py`), SMTP delivery (`mailer.py`), Langfuse tracing (`observability.py`), shared paths (`storage.py`), and datasets (`backend/data/`).
+- **`backend/`**: PostgreSQL layer (`db.py`, `schema.sql`, `manage.py`), Fernet/HMAC field encryption (`crypto.py`), auth & rate limits (`security.py`, `user_service.py`), Malaysian PII redaction & `ORDER_n`/`TRACKING_n` masking (`pii_filter.py`), input guardrails & cost math (`guardrails.py`), ownership-scoped orders (`order_service.py`), policy retrieval (`policy_kb.py`), case store (`case_store.py`), MYT analytics (`analytics.py`), LangGraph orchestration (`support_workflow.py`), SMTP delivery (`mailer.py`), Langfuse tracing (`observability.py`), shared config (`storage.py`), and starter seed fixtures (`backend/data/`).
 - **`frontend/`**: UI layer — entry point (`main.py`), Auth Gate (`auth_views.py`), Customer workspace (`customer_portal.py`), Staff dashboards & approval queue (`staff_portal.py`), Apache ECharts builders (`charts.py`), and shared notices/formatters (`constants.py`).
 - **`evaluation/`**: 20-question evaluation benchmark (`eval_questions.json`, `run_eval.py`, `eval_report.py`), full verification suite (`verify_system.py`), idempotent user seeder (`seed_users.py`), and dashboard data seeder (`seed_dashboard_data.py`).
 - **`docs/`**: Committed real-model evaluation report ([EVAL_REPORT.md](docs/EVAL_REPORT.md)) and screenshots ([`docs/screenshots/`](docs/screenshots/)).
@@ -173,16 +190,26 @@ flowchart TD
 | **`auto`** | Refund requested for verified owned order `<= RM 100` inside 30-day return window | Auto-approved & dispatched | No |
 | **`chat`** | Routine shipping tracking, account help, or general policy/catalog questions (even after PII or HTML stripping) | Direct reply shown immediately on screen | No |
 
-### 3.5 Harness, Security & Malaysia PDPA Controls
+### 3.5 Database Tables, Encryption & Data Retention
+
+| PostgreSQL Table (`backend/schema.sql`) | Purpose | Protected / Encrypted Fields | Retention Policy |
+|---|---|---|---|
+| **`users`** | Customer (`customer`) & staff (`emp`) accounts + PDPA timestamps | `password_hash` (`bcrypt` cost 12); `name_enc`, `email_enc` (Fernet); `email_hash` (keyed HMAC-SHA256) | Active account lifetime (730d inactivity target) |
+| **`orders`** | Customer purchases & per-order PDPA consent | `customer_name_enc`, `customer_email_enc` (Fernet); `customer_email_hash` (HMAC) | 730 days (statutory order & consent audit) |
+| **`cases`** | AI triage results, pending queue, staff edits & resolution status | `customer_name_enc`, `customer_email_enc`, `ticket_enc`, `draft_enc`, `final_reply_enc`, `order_summary_enc`, `staff_note_enc`, `mail_note_enc` (Fernet) | 90 days recommended operational retention |
+| **`sessions`** | Active & revoked server-side login sessions | `token_hash` (SHA-256), `email_hash` (HMAC) | Revoked immediately on sign-out / password reset |
+| **`password_resets`** | Single-use session-bound 6-digit verification codes | `code_hash` (SHA-256 of `session:code`), `email_enc` (Fernet) | 30-minute expiry; burned on use, exit, or 5 wrong tries |
+| **`auth_limits`** | Sliding-window brute-force & reset flood protection | `email_hash` (HMAC) + timestamp | Pruned automatically after 60s (login) / 24h (reset) |
+
+### 3.6 Harness, Security & Malaysia PDPA Controls
 - **Authentication & Role Separation:** Salted `bcrypt` (cost 12) passwords; `role` column (`customer` vs `emp`), where public signup always assigns `customer`.
 - **Rate Limits & Reset Sessions:** Sliding `5 failures / 60s` login lockout; `3 requests / 24h` password reset limit with single-use SHA-256 session-bound 6-digit codes (`30 min` expiry, max `5` tries, auto-invalidated on leaving Forgot Password, revokes all sessions on completion).
 - **Pre-LLM Guardrails (`guardrails.py`):** Strips HTML/`<script>` tags, blocks gibberish, and routes English/Bahasa Malaysia prompt injections directly to staff before any LLM API call.
 - **Malaysia PDPA Masking (`pii_filter.py`):** Scrubs NRIC/MyKad, card numbers, phone numbers, emails, passports, Malaysian addresses, and customer names (`[name]`), and swaps real order/tracking IDs to `ORDER_n` / `TRACKING_n` before prompt construction, restoring them only after drafting completes.
-- **Anti-IDOR & Consent:** `order_service.find_order()` strictly filters by the signed-in user's email; unchecked per-account and per-order PDPA consent checkboxes are enforced on creation.
-- **Data Retention:** Local JSON files persist user/order/case state inside `backend/data/`; ephemeral auth state (`sessions.json`, `password_resets.json`, `auth_limits.json`) is excluded from Git via `.gitignore`.
+- **Anti-IDOR & Consent:** `order_service.find_order()` strictly filters by `customer_email_hash` inside PostgreSQL; unchecked per-account and per-order PDPA consent checkboxes are enforced before inserts.
 
-### 3.6 Design Choices & Next Improvements
-- **JSON Stores vs. PostgreSQL:** Chose zero-setup local JSON storage under `backend/data/` so reviewers can clone and run the full portal cleanly without local database provisioning; migrating `storage.py` to PostgreSQL with connection pooling and row-level encryption is the next step for multi-instance production deployment.
+### 3.7 Design Choices & Next Improvements
+- **PostgreSQL 18 + Field-Level Encryption (`PRIVACY_KEY`):** Separating `crypto.py` and `db.py` lets the database store zero plaintext customer emails, names, tickets, or drafts while preserving fast SQL indexing via keyed HMAC-SHA256 `*_hash` columns.
 - **Zero-PII Placeholder Swapping:** Replacing `RG-xxxx` and courier tracking IDs with `ORDER_n` / `TRACKING_n` around every LLM call lets customers receive exact tracking numbers in chat while keeping prompt leak rate at **0%**.
 - **HTTPS Deployment:** Local development binds HTTP (`localhost:8501`); production deployment should terminate TLS/HTTPS at a reverse proxy (`Nginx` / `Caddy`) with `Cache-Control: no-store`.
 

@@ -1,14 +1,15 @@
-"""Password hashing, sliding-window rate limits, sessions, and 6-digit password resets."""
+"""Password hashing, PostgreSQL rate limits, encrypted session store, and 6-digit password resets."""
 
 import hashlib
 import hmac
 import re
 import secrets
 import time
+from datetime import datetime
 
 import bcrypt
 
-from backend import mailer, storage
+from backend import crypto, db, mailer
 
 MAX_LOGIN_FAILURES_PER_MIN = 5
 LOGIN_WINDOW_SECONDS = 60
@@ -21,11 +22,6 @@ MIN_PASSWORD_LENGTH = 8
 DUMMY_HASH = bcrypt.hashpw(b"dummy-timing-guard", bcrypt.gensalt(rounds=12)).decode(
     "utf-8"
 )
-
-USERS_FILE = "users.json"
-RESETS_FILE = "password_resets.json"
-LIMITS_FILE = "auth_limits.json"
-SESSIONS_FILE = "sessions.json"
 
 
 class AuthError(Exception):
@@ -57,48 +53,42 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def _load_limits() -> dict:
-    data = storage.read_json(LIMITS_FILE, {})
-    return {
-        "login_failures": data.get("login_failures", {}),
-        "reset_requests": data.get("reset_requests", {}),
-    }
-
-
-def _prune_recent(
-    timestamps: list[float], window_seconds: int, now: float
-) -> list[float]:
-    cutoff = now - window_seconds
-    return [ts for ts in timestamps if ts > cutoff]
-
-
-def check_login_rate_limit(norm_email: str, now: float | None = None) -> tuple[dict, list[float]]:
-    """Enforce sliding-window failed-login limit before verifying credentials."""
+def check_login_rate_limit(norm_email: str, now: float | None = None) -> list[float]:
+    """Enforce sliding-window failed-login limit in PostgreSQL before checking credentials."""
     now_ts = time.time() if now is None else now
-    limits = _load_limits()
-    recent_failures = _prune_recent(
-        limits["login_failures"].get(norm_email, []), LOGIN_WINDOW_SECONDS, now_ts
-    )
-    if len(recent_failures) >= MAX_LOGIN_FAILURES_PER_MIN:
-        wait_secs = max(
-            1, int(LOGIN_WINDOW_SECONDS - (now_ts - min(recent_failures)))
+    cutoff = now_ts - LOGIN_WINDOW_SECONDS
+    ehash = crypto.blind_index(norm_email)
+    with db.connect() as conn:
+        conn.execute(
+            "DELETE FROM auth_limits WHERE email_hash = %s AND kind = 'login' AND attempted_at <= %s",
+            (ehash, cutoff),
         )
+        rows = conn.execute(
+            "SELECT attempted_at FROM auth_limits WHERE email_hash = %s AND kind = 'login' ORDER BY attempted_at ASC",
+            (ehash,),
+        ).fetchall()
+    recent = [float(r["attempted_at"]) for r in rows]
+    if len(recent) >= MAX_LOGIN_FAILURES_PER_MIN:
+        wait_secs = max(1, int(LOGIN_WINDOW_SECONDS - (now_ts - min(recent))))
         raise AuthError(
             f"Too many wrong password attempts (max {MAX_LOGIN_FAILURES_PER_MIN} per minute). "
             f"Try again in {wait_secs}s."
         )
-    return limits, recent_failures
+    return recent
 
 
 def record_login_failure(
-    limits: dict, recent_failures: list[float], norm_email: str, now: float | None = None
+    recent_failures: list[float], norm_email: str, now: float | None = None
 ) -> None:
-    """Record a failed login attempt and raise generic AuthError with remaining tries."""
+    """Record a failed login attempt in PostgreSQL and raise generic AuthError."""
     now_ts = time.time() if now is None else now
-    recent_failures.append(now_ts)
-    limits["login_failures"][norm_email] = recent_failures
-    storage.write_json(LIMITS_FILE, limits)
-    remaining = MAX_LOGIN_FAILURES_PER_MIN - len(recent_failures)
+    ehash = crypto.blind_index(norm_email)
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO auth_limits (email_hash, kind, attempted_at) VALUES (%s, 'login', %s)",
+            (ehash, now_ts),
+        )
+    remaining = MAX_LOGIN_FAILURES_PER_MIN - (len(recent_failures) + 1)
     if remaining > 0:
         raise AuthError(
             f"Invalid email or password ({remaining} attempt(s) left before 1-minute lock)."
@@ -108,93 +98,95 @@ def record_login_failure(
     )
 
 
-def clear_login_failures(limits: dict, norm_email: str) -> None:
+def clear_login_failures(norm_email: str) -> None:
     """Clear login failure history after a successful authentication."""
-    limits["login_failures"].pop(norm_email, None)
-    storage.write_json(LIMITS_FILE, limits)
+    ehash = crypto.blind_index(norm_email)
+    with db.connect() as conn:
+        conn.execute(
+            "DELETE FROM auth_limits WHERE email_hash = %s AND kind = 'login'",
+            (ehash,),
+        )
 
 
 def create_session(user: dict) -> str:
-    """Create and persist an opaque server-side session token."""
+    """Create and persist an opaque server-side session token in PostgreSQL."""
     raw_session = secrets.token_urlsafe(32)
-    sessions = storage.read_json(SESSIONS_FILE, [])
-    sessions.append(
-        {
-            "token_hash": sha256_hex(raw_session),
-            "user_id": user["user_id"],
-            "email": user["email"],
-            "created_at": storage.utc_now_iso(),
-            "revoked": False,
-        }
-    )
-    storage.write_json(SESSIONS_FILE, sessions)
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO sessions (token_hash, user_id, email_hash, created_at, revoked)
+            VALUES (%s, %s, %s, NOW(), FALSE)
+            """,
+            (sha256_hex(raw_session), user["user_id"], crypto.blind_index(user["email"])),
+        )
     return raw_session
 
 
-def lookup_session_email(raw_token: str | None) -> str | None:
-    """Return the authenticated email if raw_token maps to an active server session."""
+def lookup_session_user_row(raw_token: str | None) -> dict | None:
+    """Return raw user row if raw_token maps to an active unrevoked session."""
     if not raw_token:
         return None
     token_hash = sha256_hex(raw_token)
-    sessions = storage.read_json(SESSIONS_FILE, [])
-    match = next(
-        (
-            s
-            for s in sessions
-            if not s.get("revoked") and hmac.compare_digest(s["token_hash"], token_hash)
-        ),
-        None,
-    )
-    return match["email"] if match else None
+    with db.connect() as conn:
+        return conn.execute(
+            """
+            SELECT u.*
+            FROM sessions s
+            JOIN users u ON u.user_id = s.user_id
+            WHERE s.token_hash = %s AND s.revoked = FALSE
+            """,
+            (token_hash,),
+        ).fetchone()
 
 
 def revoke_session(raw_token: str | None) -> None:
     """Revoke the current session token immediately on sign-out."""
     if not raw_token:
         return
-    token_hash = sha256_hex(raw_token)
-    sessions = storage.read_json(SESSIONS_FILE, [])
-    changed = False
-    for s in sessions:
-        if hmac.compare_digest(s["token_hash"], token_hash) and not s.get("revoked"):
-            s["revoked"] = True
-            changed = True
-    if changed:
-        storage.write_json(SESSIONS_FILE, sessions)
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE sessions SET revoked = TRUE WHERE token_hash = %s AND revoked = FALSE",
+            (sha256_hex(raw_token),),
+        )
 
 
 def revoke_all_user_sessions(email: str) -> None:
     """Revoke every active session for an email (called after password reset)."""
-    norm_email = normalize_email(email)
-    sessions = storage.read_json(SESSIONS_FILE, [])
-    changed = False
-    for s in sessions:
-        if s.get("email") == norm_email and not s.get("revoked"):
-            s["revoked"] = True
-            changed = True
-    if changed:
-        storage.write_json(SESSIONS_FILE, sessions)
+    ehash = crypto.blind_index(normalize_email(email))
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE sessions SET revoked = TRUE WHERE email_hash = %s AND revoked = FALSE",
+            (ehash,),
+        )
 
 
-def request_password_reset(email: str, users: list[dict]) -> dict:
+def request_password_reset(email: str, user: dict | None) -> dict:
     """Create a session-bound 6-digit reset code (30-min expiry, max 3 requests/24h)."""
     norm_email = normalize_email(email)
     if not mailer.ONE_ADDRESS.fullmatch(norm_email):
         raise AuthError("Enter a valid email address.")
 
     now = time.time()
-    limits = _load_limits()
-    recent_resets = _prune_recent(
-        limits["reset_requests"].get(norm_email, []), RESET_WINDOW_SECONDS, now
-    )
-    if len(recent_resets) >= MAX_RESETS_PER_DAY:
-        raise AuthError(
-            f"Daily password reset limit reached (max {MAX_RESETS_PER_DAY} requests per 24 hours)."
-        )
+    cutoff = now - RESET_WINDOW_SECONDS
+    ehash = crypto.blind_index(norm_email)
 
-    recent_resets.append(now)
-    limits["reset_requests"][norm_email] = recent_resets
-    storage.write_json(LIMITS_FILE, limits)
+    with db.connect() as conn:
+        conn.execute(
+            "DELETE FROM auth_limits WHERE email_hash = %s AND kind = 'reset' AND attempted_at <= %s",
+            (ehash, cutoff),
+        )
+        cnt_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM auth_limits WHERE email_hash = %s AND kind = 'reset'",
+            (ehash,),
+        ).fetchone()
+        if int(cnt_row["cnt"]) >= MAX_RESETS_PER_DAY:
+            raise AuthError(
+                f"Daily password reset limit reached (max {MAX_RESETS_PER_DAY} requests per 24 hours)."
+            )
+        conn.execute(
+            "INSERT INTO auth_limits (email_hash, kind, attempted_at) VALUES (%s, 'reset', %s)",
+            (ehash, now),
+        )
 
     reset_session_id = secrets.token_urlsafe(24)
     result = {
@@ -208,29 +200,30 @@ def request_password_reset(email: str, users: list[dict]) -> dict:
         "demo_code": None,
     }
 
-    user = next((u for u in users if u["email"] == norm_email), None)
     if not user:
         return result
 
     code = f"{secrets.randbelow(1_000_000):06d}"
-    resets = storage.read_json(RESETS_FILE, [])
-    for r in resets:
-        if r.get("email") == norm_email and not r.get("used"):
-            r["used"] = True
-
-    resets.append(
-        {
-            "reset_session_id": reset_session_id,
-            "code_hash": sha256_hex(f"{reset_session_id}:{code}"),
-            "email": norm_email,
-            "created_at": now,
-            "expires_at": now + RESET_TOKEN_EXPIRY_MINUTES * 60,
-            "attempts": 0,
-            "verified": False,
-            "used": False,
-        }
-    )
-    storage.write_json(RESETS_FILE, resets)
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE password_resets SET used = TRUE WHERE email_hash = %s AND used = FALSE",
+            (ehash,),
+        )
+        conn.execute(
+            """
+            INSERT INTO password_resets
+                (reset_session_id, code_hash, email_hash, email_enc, created_at, expires_at, attempts, verified, used)
+            VALUES (%s, %s, %s, %s, %s, %s, 0, FALSE, FALSE)
+            """,
+            (
+                reset_session_id,
+                sha256_hex(f"{reset_session_id}:{code}"),
+                ehash,
+                crypto.encrypt_text(norm_email),
+                now,
+                now + RESET_TOKEN_EXPIRY_MINUTES * 60,
+            ),
+        )
 
     if not norm_email.endswith(".test"):
         try:
@@ -259,25 +252,22 @@ def cancel_password_reset(reset_session_id: str | None) -> None:
     """Invalidate a session-bound reset code as soon as the user leaves Forgot Password."""
     if not reset_session_id:
         return
-    resets = storage.read_json(RESETS_FILE, [])
-    changed = False
-    for r in resets:
-        if r.get("reset_session_id") == reset_session_id and not r.get("used"):
-            r["used"] = True
-            changed = True
-    if changed:
-        storage.write_json(RESETS_FILE, resets)
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE password_resets SET used = TRUE WHERE reset_session_id = %s AND used = FALSE",
+            (reset_session_id,),
+        )
 
 
-def _load_active_reset(reset_session_id: str | None) -> tuple[list[dict], dict]:
+def _load_active_reset(conn, reset_session_id: str | None) -> dict:
     if not reset_session_id:
         raise AuthError(
             "Forgot-password session is missing. Please request a new 6-digit code."
         )
-    resets = storage.read_json(RESETS_FILE, [])
-    rec = next(
-        (r for r in resets if r.get("reset_session_id") == reset_session_id), None
-    )
+    rec = conn.execute(
+        "SELECT * FROM password_resets WHERE reset_session_id = %s",
+        (reset_session_id,),
+    ).fetchone()
     if not rec:
         raise AuthError(
             "Invalid or expired forgot-password session. Request a new code."
@@ -286,17 +276,23 @@ def _load_active_reset(reset_session_id: str | None) -> tuple[list[dict], dict]:
         raise AuthError(
             "This reset code is no longer active. Please request a new code."
         )
-    if time.time() > rec["expires_at"]:
-        rec["used"] = True
-        storage.write_json(RESETS_FILE, resets)
+    if time.time() > float(rec["expires_at"]):
+        conn.execute(
+            "UPDATE password_resets SET used = TRUE WHERE reset_session_id = %s",
+            (reset_session_id,),
+        )
+        conn.commit()
         raise AuthError(
             "This reset code has expired (30-minute limit). Request a new code."
         )
-    if rec.get("attempts", 0) >= MAX_RESET_CODE_ATTEMPTS:
-        rec["used"] = True
-        storage.write_json(RESETS_FILE, resets)
+    if int(rec.get("attempts", 0)) >= MAX_RESET_CODE_ATTEMPTS:
+        conn.execute(
+            "UPDATE password_resets SET used = TRUE WHERE reset_session_id = %s",
+            (reset_session_id,),
+        )
+        conn.commit()
         raise AuthError("Too many wrong verification codes. Please request a new code.")
-    return resets, rec
+    return rec
 
 
 def verify_reset_code(reset_session_id: str | None, code: str) -> dict:
@@ -305,60 +301,73 @@ def verify_reset_code(reset_session_id: str | None, code: str) -> dict:
     if not re.fullmatch(r"\d{6}", clean_code):
         raise AuthError("Enter the 6-digit numeric verification code.")
 
-    resets, rec = _load_active_reset(reset_session_id)
-    expected_hash = sha256_hex(f"{reset_session_id}:{clean_code}")
-    if not hmac.compare_digest(rec["code_hash"], expected_hash):
-        rec["attempts"] = rec.get("attempts", 0) + 1
-        left = MAX_RESET_CODE_ATTEMPTS - rec["attempts"]
-        if left <= 0:
-            rec["used"] = True
-            storage.write_json(RESETS_FILE, resets)
-            raise AuthError(
-                "Too many wrong verification codes. Please request a new code."
+    with db.connect() as conn:
+        rec = _load_active_reset(conn, reset_session_id)
+        expected_hash = sha256_hex(f"{reset_session_id}:{clean_code}")
+        if not hmac.compare_digest(rec["code_hash"], expected_hash):
+            attempts = int(rec.get("attempts", 0)) + 1
+            left = MAX_RESET_CODE_ATTEMPTS - attempts
+            if left <= 0:
+                conn.execute(
+                    "UPDATE password_resets SET attempts = %s, used = TRUE WHERE reset_session_id = %s",
+                    (attempts, reset_session_id),
+                )
+                conn.commit()
+                raise AuthError(
+                    "Too many wrong verification codes. Please request a new code."
+                )
+            conn.execute(
+                "UPDATE password_resets SET attempts = %s WHERE reset_session_id = %s",
+                (attempts, reset_session_id),
             )
-        storage.write_json(RESETS_FILE, resets)
-        raise AuthError(f"Incorrect 6-digit code ({left} attempt(s) left).")
+            conn.commit()
+            raise AuthError(f"Incorrect 6-digit code ({left} attempt(s) left).")
 
-    rec["verified"] = True
-    storage.write_json(RESETS_FILE, resets)
-    return {"email": rec["email"], "verified": True}
+        conn.execute(
+            "UPDATE password_resets SET verified = TRUE WHERE reset_session_id = %s",
+            (reset_session_id,),
+        )
+        email = crypto.decrypt_text(rec["email_enc"])
+    return {"email": email, "verified": True}
 
 
 def complete_password_reset(
     reset_session_id: str | None,
     new_password: str,
     confirm_password: str,
-    users: list[dict],
 ) -> None:
-    """Update password hash after 6-digit verification and revoke active sessions."""
-    resets, rec = _load_active_reset(reset_session_id)
-    if not rec.get("verified"):
-        raise AuthError(
-            "Verify your 6-digit code first before resetting your password."
+    """Update password hash in PostgreSQL after 6-digit verification and revoke active sessions."""
+    with db.connect() as conn:
+        rec = _load_active_reset(conn, reset_session_id)
+        if not rec.get("verified"):
+            raise AuthError(
+                "Verify your 6-digit code first before resetting your password."
+            )
+        if len(new_password or "") < MIN_PASSWORD_LENGTH:
+            raise AuthError(
+                f"Password must be at least {MIN_PASSWORD_LENGTH} characters long."
+            )
+        if new_password != confirm_password:
+            raise AuthError("Passwords do not match.")
+
+        ehash = rec["email_hash"]
+        target_email = crypto.decrypt_text(rec["email_enc"])
+        updated = conn.execute(
+            "UPDATE users SET password_hash = %s WHERE email_hash = %s",
+            (hash_password(new_password), ehash),
+        ).rowcount
+        if not updated:
+            raise AuthError("Account not found.")
+
+        conn.execute(
+            "UPDATE password_resets SET used = TRUE WHERE reset_session_id = %s",
+            (reset_session_id,),
         )
-    if len(new_password or "") < MIN_PASSWORD_LENGTH:
-        raise AuthError(
-            f"Password must be at least {MIN_PASSWORD_LENGTH} characters long."
+        conn.execute(
+            "DELETE FROM auth_limits WHERE email_hash = %s AND kind = 'login'",
+            (ehash,),
         )
-    if new_password != confirm_password:
-        raise AuthError("Passwords do not match.")
-
-    target_email = rec["email"]
-    updated = False
-    for u in users:
-        if u["email"] == target_email:
-            u["password_hash"] = hash_password(new_password)
-            updated = True
-            break
-    if not updated:
-        raise AuthError("Account not found.")
-    storage.write_json(USERS_FILE, users)
-
-    rec["used"] = True
-    storage.write_json(RESETS_FILE, resets)
-
-    limits = _load_limits()
-    limits["login_failures"].pop(target_email, None)
-    storage.write_json(LIMITS_FILE, limits)
-
-    revoke_all_user_sessions(target_email)
+        conn.execute(
+            "UPDATE sessions SET revoked = TRUE WHERE email_hash = %s AND revoked = FALSE",
+            (ehash,),
+        )

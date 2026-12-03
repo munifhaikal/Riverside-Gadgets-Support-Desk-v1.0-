@@ -9,7 +9,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import streamlit as st
 
-from backend import case_store, support_workflow, user_service
+from backend import case_store, db, order_service, support_workflow, user_service
 from frontend import auth_views, customer_portal, staff_portal
 
 st.set_page_config(
@@ -18,6 +18,8 @@ st.set_page_config(
     layout="wide",
 )
 
+db.apply_schema()
+order_service.ensure_seed_orders()
 user_service.ensure_seed_users()
 case_store.ensure_seed_cases()
 

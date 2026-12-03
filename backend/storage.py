@@ -39,14 +39,17 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def myt_date_from_iso(ts: str | None) -> date | None:
-    """Convert an ISO-8601 timestamp string to a MYT (UTC+8) calendar date."""
+def myt_date_from_iso(ts: str | datetime | None) -> date | None:
+    """Convert an ISO-8601 timestamp string or datetime to a MYT (UTC+8) calendar date."""
     if not ts:
         return None
-    try:
-        dt = datetime.fromisoformat(ts)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(MYT).date()
-    except ValueError:
-        return None
+    if isinstance(ts, datetime):
+        dt = ts
+    else:
+        try:
+            dt = datetime.fromisoformat(ts)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(MYT).date()
